@@ -1,3 +1,5 @@
+> **About this fork (private).** Based on [rossserven/ha-hondalink](https://github.com/rossserven/ha-hondalink) `feature/acuralink-support` (commit `d749e8bd`), itself a fork of [daviddelahoz/ha-hondalink](https://github.com/daviddelahoz/ha-hondalink). Adds a fix for the options flow on HA 2026.11 and removes the engine-running and window entities, which a 2025 Acura RDX (MY17 telematics) never reports. Tested on that car with brand **AcuraLink**. See [PATCHES.md](PATCHES.md).
+
 <p align="center">
   <img src="assets/logo.png" alt="HondaLink Home Assistant integration logo" width="180">
 </p>
