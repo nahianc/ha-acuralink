@@ -124,11 +124,6 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
         value_fn=_speed_mph,
     ),
     HondaLinkSensorDescription(
-        key="remote_engine_status",
-        translation_key="remote_engine_status",
-        value_fn=lambda body: get_path(body, "remoteEngineStart.vehicleStartEvent.resStatus"),
-    ),
-    HondaLinkSensorDescription(
         key="last_update",
         translation_key="last_update",
         device_class=SensorDeviceClass.TIMESTAMP,

@@ -56,19 +56,16 @@
       "rear_left_tire_pressure": {"name": "Rear left tire pressure"},
       "rear_right_tire_pressure": {"name": "Rear right tire pressure"},
       "vehicle_speed": {"name": "Vehicle speed"},
-      "remote_engine_status": {"name": "Remote engine status"},
       "last_update": {"name": "Last update"}
     },
     "binary_sensor": {
       "any_door_open": {"name": "Any door open"},
       "hood_open": {"name": "Hood open"},
       "trunk_open": {"name": "Trunk open"},
-      "any_window_open": {"name": "Any window open"},
       "any_light_on": {"name": "Any light on"},
       "warning_lamp_on": {"name": "Warning lamp on"},
       "tire_pressure_low": {"name": "Tire pressure low"},
-      "maintenance_due": {"name": "Maintenance due"},
-      "remote_engine_running": {"name": "Remote engine running"}
+      "maintenance_due": {"name": "Maintenance due"}
     },
     "button": {
       "start_engine": {"name": "Start engine"},

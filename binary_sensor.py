@@ -20,7 +20,6 @@ class HondaLinkBinarySensorDescription(BinarySensorEntityDescription):
 
 
 DOOR_KEYS = ["firstRowDriver", "firstRowPassenger", "secondRowDriver", "secondRowPassenger"]
-WINDOW_KEYS = ["frontWindowDR", "frontWindowAS", "rearWindowRR", "rearWindowRL"]
 
 
 BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
@@ -41,12 +40,6 @@ BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
         translation_key="trunk_open",
         device_class=BinarySensorDeviceClass.OPENING,
         value_fn=lambda body: any_open_state(body, "doorStatus", ["trunk"]),
-    ),
-    HondaLinkBinarySensorDescription(
-        key="any_window_open",
-        translation_key="any_window_open",
-        device_class=BinarySensorDeviceClass.WINDOW,
-        value_fn=lambda body: any_open_state(body, "windowStatus", WINDOW_KEYS, "closeState"),
     ),
     HondaLinkBinarySensorDescription(
         key="any_light_on",
@@ -79,11 +72,6 @@ BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
             "codes": get_path(body, "maintenanceMinder.mmCodes"),
             "items": maintenance_items(body),
         },
-    ),
-    HondaLinkBinarySensorDescription(
-        key="remote_engine_running",
-        translation_key="remote_engine_running",
-        value_fn=lambda body: str(get_path(body, "remoteEngineStart.vehicleStartEvent.resStatus", "")).upper() == "ON",
     ),
 )
 
