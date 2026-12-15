@@ -1,9 +1,8 @@
-# ha-hondalink: installed copy and local patches
+# ha-acuralink: installed copy and local patches
 
-This folder is the exact copy of `/homeassistant/custom_components/hondalink` on the HA VM (105).
-To reinstall it, copy everything except this file to that folder, then **restart** Core (a reload isn't enough).
+Installed via Home Assistant Marketplace as a custom repository (`nahianc/ha-acuralink`, tracking GitHub Releases). Keeps internal domain `hondalink` (`/homeassistant/custom_components/hondalink`). Restart Core after updating.
 
-Repo (private): https://github.com/nahianc/ha-hondalink, `main` branch. That's the upstream history plus these patches as commits.
+Repo (public): https://github.com/nahianc/ha-acuralink, `main` branch. That's the upstream history plus these patches as commits.
 
 ## Source
 - Repo: `rossserven/ha-hondalink`, branch `feature/acuralink-support`, commit `d749e8bd` (2026-11-03).
