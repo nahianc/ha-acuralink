@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import json
 import logging
 import time
@@ -136,11 +137,14 @@ class HondaLinkAPI:
         lock_command: str = DEFAULT_LOCK_COMMAND,
         unlock_command: str = DEFAULT_UNLOCK_COMMAND,
         brand: str = DEFAULT_BRAND,
+        on_auth_update: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.session = session
         self.brand = brand if brand in BRANDS else DEFAULT_BRAND
         self.push: HondaLinkPushClient | None = None
         self._push_retry_at = 0.0
+        self._login_lock = asyncio.Lock()
+        self._on_auth_update = on_auth_update
         self._brand = BRANDS[self.brand]
         self.email = email
         self.password = password
@@ -201,11 +205,23 @@ class HondaLinkAPI:
         self.country = user.get("country_code") or self.country or DEFAULT_COUNTRY
         self.language = user.get("language_code") or self.language or DEFAULT_LANGUAGE
         self.hidas_ident = user.get("hidas_ident") or self.hidas_ident
+        if self._on_auth_update is not None:
+            self._on_auth_update(self.export_auth_data())
 
     async def async_ensure_login(self) -> None:
         if self.access_token and self.expires_at > time.time() and self.hidas_ident:
             return
-        await self.async_login()
+        async with self._login_lock:
+            if self.access_token and self.expires_at > time.time() and self.hidas_ident:
+                return
+            await self.async_login()
+
+    async def _async_relogin(self, failed_token: str | None) -> None:
+        async with self._login_lock:
+            if self.access_token and self.access_token != failed_token:
+                return
+            self.access_token = None
+            await self.async_login()
 
     def export_auth_data(self) -> dict[str, Any]:
         return {
@@ -544,13 +560,21 @@ class HondaLinkAPI:
     ) -> dict[str, Any]:
         await self.async_ensure_login()
         url = f"{API_BASE}{path}"
+        used_token = self.access_token
         headers = self._api_headers()
-        data = await self._send(method, url, headers=headers, json_body=json_body)
+        try:
+            data = await self._send(method, url, headers=headers, json_body=json_body)
+        except HondaLinkAuthError:
+            if not retry:
+                raise
+            _LOGGER.debug("HondaLink API returned 401/403 on %s; re-authenticating and retrying", path)
+            await self._async_relogin(used_token)
+            headers = self._api_headers()
+            return await self._send(method, url, headers=headers, json_body=json_body)
 
         error_code = str((data.get("Header") or {}).get("ErrorCode") or "")
         if retry and error_code == "401":
-            self.access_token = None
-            await self.async_login()
+            await self._async_relogin(used_token)
             headers = self._api_headers()
             data = await self._send(method, url, headers=headers, json_body=json_body)
 

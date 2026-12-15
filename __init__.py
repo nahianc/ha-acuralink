@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 import uuid
 
 import aiohttp
@@ -59,6 +60,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if changed:
         hass.config_entries.async_update_entry(entry, data=data)
 
+    def _persist_auth_data(auth_data: dict[str, Any]) -> None:
+        current = entry.data
+        if any(current.get(key) != value for key, value in auth_data.items()):
+            hass.config_entries.async_update_entry(entry, data={**current, **auth_data})
+
     session = async_create_clientsession(hass, cookie_jar=aiohttp.CookieJar())
     api = HondaLinkAPI(
         session,
@@ -78,12 +84,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         lock_command=entry.options.get(CONF_LOCK_COMMAND, DEFAULT_LOCK_COMMAND),
         unlock_command=entry.options.get(CONF_UNLOCK_COMMAND, DEFAULT_UNLOCK_COMMAND),
         brand=data.get(CONF_BRAND, DEFAULT_BRAND),
+        on_auth_update=_persist_auth_data,
     )
     await api.async_ensure_login()
-
-    auth_data = api.export_auth_data()
-    if any(data.get(key) != value for key, value in auth_data.items()):
-        hass.config_entries.async_update_entry(entry, data={**data, **auth_data})
+    _persist_auth_data(api.export_auth_data())
 
     await api.async_ensure_push()
     entry.async_on_unload(api.async_stop_push)

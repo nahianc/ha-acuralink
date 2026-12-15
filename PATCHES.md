@@ -28,3 +28,12 @@ Repo (private): https://github.com/nahianc/ha-hondalink, `main` branch. That's t
 
 `const.py` `ACURA_DASHBOARD_FILTERS` still requests `windowStatus` and `remoteEngineStart`. It's left as-is
 because that exact list is known to work, and Honda answers some other filter lists with "Unauthorized".
+
+## Local patches (2026-12-15)
+3. `api.py`, `__init__.py`: re-authenticate on HTTP 401/403 and persist refreshed tokens.
+   - `_send()` raises `HondaLinkAuthError` on HTTP 401/403 before returning to `_request_api()`, so the
+     existing `Header.ErrorCode == "401"` retry branch was unreachable when Honda revoked an access token
+     server-side before its ~180-day `expires_in`. `_request_api()` now catches `HondaLinkAuthError`,
+     re-logs in once (serialized with an `asyncio.Lock`), and retries the request.
+   - `HondaLinkAPI` accepts an `on_auth_update` callback used by `__init__.py` to persist refreshed tokens
+     back to `entry.data` immediately.
