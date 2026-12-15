@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
-from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity, BinarySensorEntityDescription
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+    BinarySensorEntityDescription,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DATA_COORDINATOR, DOMAIN
+from . import HondaLinkConfigEntry
 from .entity import HondaLinkEntity
-from .util import active_warning_lamps, any_light_on, any_open_state, get_path, maintenance_items, status_body
+from .util import active_warning_lamps, any_light_on, any_open_state, get_path, maintenance_items
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -20,6 +24,14 @@ class HondaLinkBinarySensorDescription(BinarySensorEntityDescription):
 
 
 DOOR_KEYS = ["firstRowDriver", "firstRowPassenger", "secondRowDriver", "secondRowPassenger"]
+
+
+def _warning_lamp_attrs(body: dict[str, Any]) -> dict[str, Any]:
+    lamps = active_warning_lamps(body)
+    return {
+        "warnings": [lamp.get("titleString") for lamp in lamps],
+        "messages": [lamp.get("messageString") for lamp in lamps],
+    }
 
 
 BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
@@ -51,17 +63,20 @@ BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
         key="warning_lamp_on",
         translation_key="warning_lamp_on",
         device_class=BinarySensorDeviceClass.PROBLEM,
-        value_fn=lambda body: bool(active_warning_lamps(body)),
-        attr_fn=lambda body: {
-            "warnings": [lamp.get("titleString") for lamp in active_warning_lamps(body)],
-            "messages": [lamp.get("messageString") for lamp in active_warning_lamps(body)],
-        },
+        value_fn=lambda body: (
+            bool(active_warning_lamps(body)) if get_path(body, "warningLamps") is not None else None
+        ),
+        attr_fn=_warning_lamp_attrs,
     ),
     HondaLinkBinarySensorDescription(
         key="tire_pressure_low",
         translation_key="tire_pressure_low",
         device_class=BinarySensorDeviceClass.PROBLEM,
-        value_fn=lambda body: any(lamp.get("lampName") == "PUNCTURE_LAMP" for lamp in active_warning_lamps(body)),
+        value_fn=lambda body: (
+            any(lamp.get("lampName") == "PUNCTURE_LAMP" for lamp in active_warning_lamps(body))
+            if get_path(body, "warningLamps") is not None
+            else None
+        ),
     ),
     HondaLinkBinarySensorDescription(
         key="maintenance_due",
@@ -76,24 +91,26 @@ BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
 )
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
-    coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+async def async_setup_entry(
+    hass: HomeAssistant, entry: HondaLinkConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    coordinator = entry.runtime_data
     async_add_entities(HondaLinkBinarySensor(coordinator, entry, description) for description in BINARY_SENSORS)
 
 
 class HondaLinkBinarySensor(HondaLinkEntity, BinarySensorEntity):
     entity_description: HondaLinkBinarySensorDescription
 
-    def __init__(self, coordinator, entry: ConfigEntry, description: HondaLinkBinarySensorDescription) -> None:
+    def __init__(self, coordinator, entry: HondaLinkConfigEntry, description: HondaLinkBinarySensorDescription) -> None:
         super().__init__(coordinator, entry, description.key)
         self.entity_description = description
 
     @property
     def is_on(self) -> bool | None:
-        return self.entity_description.value_fn(status_body(self.coordinator.data or {}))
+        return self.entity_description.value_fn(self._body)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         if self.entity_description.attr_fn is None:
             return None
-        return self.entity_description.attr_fn(status_body(self.coordinator.data or {}))
+        return self.entity_description.attr_fn(self._body)

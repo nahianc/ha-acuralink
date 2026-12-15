@@ -10,7 +10,6 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 import json
 import logging
-import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -31,7 +30,8 @@ FEATURES = (
 )
 CONNECT_TIMEOUT = 20
 MAX_TRACKED_REQUESTS = 50
-WAIT_SLICE = 5
+
+_DISCONNECTED = object()
 
 
 class HondaLinkPushError(Exception):
@@ -59,9 +59,7 @@ class HondaLinkPushClient:
         self._closed = False
         self._ready = asyncio.Event()
         self._start_lock = asyncio.Lock()
-        self._suback_count = 0
-        self._queues: OrderedDict[str, asyncio.Queue] = OrderedDict()
-        self._thread_lock = threading.Lock()
+        self._queues: OrderedDict[str, asyncio.Queue[Any]] = OrderedDict()
 
     @property
     def is_ready(self) -> bool:
@@ -89,7 +87,7 @@ class HondaLinkPushClient:
             self._client = client
             try:
                 await asyncio.wait_for(self._ready.wait(), CONNECT_TIMEOUT)
-            except asyncio.TimeoutError as err:
+            except TimeoutError as err:
                 await self.async_stop()
                 raise HondaLinkPushError("Timed out connecting to the HondaLink push channel") from err
             if self._closed:
@@ -106,25 +104,23 @@ class HondaLinkPushClient:
     async def async_close(self) -> None:
         """Drop the connection for good (the config entry is unloading)."""
         self._closed = True
+        self._notify_waiters_disconnected()
         await self.async_stop()
         self._loop = None
         self._queues.clear()
 
     async def async_wait_result(self, request_id: str, timeout: float) -> dict[str, Any]:
         """Wait for the next message for a request id and return its ``reported`` state."""
-        loop = asyncio.get_running_loop()
+        if not self.is_ready:
+            raise HondaLinkPushDisconnected("The HondaLink push channel disconnected")
         queue = self._queue(request_id)
-        deadline = loop.time() + timeout
-        while True:
-            if not self.is_ready:
-                raise HondaLinkPushDisconnected("The HondaLink push channel disconnected")
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise HondaLinkPushError("Timed out waiting for the vehicle's result")
-            try:
-                return await asyncio.wait_for(queue.get(), min(remaining, WAIT_SLICE))
-            except asyncio.TimeoutError:
-                continue
+        try:
+            item = await asyncio.wait_for(queue.get(), timeout)
+        except TimeoutError as err:
+            raise HondaLinkPushError("Timed out waiting for the vehicle's result") from err
+        if item is _DISCONNECTED:
+            raise HondaLinkPushDisconnected("The HondaLink push channel disconnected")
+        return item
 
     def release(self, request_id: str) -> None:
         """Forget a request once its caller is done with it."""
@@ -148,7 +144,7 @@ class HondaLinkPushClient:
             client_id=self._device_id,
             transport="websockets",
             protocol=mqtt.MQTTv311,
-            clean_session=False,
+            clean_session=True,
         )
         client.tls_set()
         client.ws_set_options(
@@ -191,25 +187,35 @@ class HondaLinkPushClient:
     def _on_connect(self, client, userdata, flags, reason_code, properties) -> None:
         if reason_code.is_failure:
             _LOGGER.warning("HondaLink push channel connection refused: %s", reason_code)
+            # Stop paho's background thread from retrying with stale authorizer headers.
+            client.disconnect()
             return
-        with self._thread_lock:
-            self._suback_count = 0
-        for topic, qos in self._topics():
-            client.subscribe(topic, qos=qos)
+        client.subscribe(self._topics())
 
     def _on_subscribe(self, client, userdata, mid, reason_codes, properties) -> None:
-        with self._thread_lock:
-            self._suback_count += 1
-            done = self._suback_count >= len(FEATURES)
-        if done:
-            self._call_in_loop(self._ready.set)
+        if any(getattr(rc, "is_failure", False) for rc in reason_codes):
+            _LOGGER.warning("HondaLink push channel subscription failed: %s", reason_codes)
+            return
+        self._call_in_loop(self._ready.set)
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties) -> None:
         if reason_code.is_failure:
             _LOGGER.warning("HondaLink push channel disconnected: %s", reason_code)
         else:
             _LOGGER.debug("HondaLink push channel disconnected: %s", reason_code)
-        self._call_in_loop(self._ready.clear)
+        self._call_in_loop(self._handle_disconnect, client)
+
+    def _handle_disconnect(self, client: mqtt.Client) -> None:
+        self._ready.clear()
+        self._notify_waiters_disconnected()
+        # Stop the disconnected client so paho doesn't auto-reconnect with stale token headers;
+        # the next async_ensure_ready() will fetch a fresh token and rebuild the connection.
+        if self._client is client and self._loop is not None and not self._loop.is_closed():
+            self._loop.create_task(self.async_stop())
+
+    def _notify_waiters_disconnected(self) -> None:
+        for queue in self._queues.values():
+            queue.put_nowait(_DISCONNECTED)
 
     def _on_message(self, client, userdata, message) -> None:
         try:
@@ -224,7 +230,7 @@ class HondaLinkPushClient:
     def _deliver(self, request_id: str, reported: dict[str, Any]) -> None:
         self._queue(request_id).put_nowait(reported)
 
-    def _queue(self, request_id: str) -> asyncio.Queue:
+    def _queue(self, request_id: str) -> asyncio.Queue[Any]:
         queue = self._queues.get(request_id)
         if queue is None:
             queue = self._queues[request_id] = asyncio.Queue()

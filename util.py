@@ -21,28 +21,28 @@ def status_body(data: dict[str, Any]) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-def to_int(value: Any) -> int | None:
-    try:
-        if value in (None, "", "unknown"):
-            return None
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
+def _is_missing(value: Any) -> bool:
+    return value in (None, "", "unknown")
 
 
 def to_float(value: Any) -> float | None:
     try:
-        if value in (None, "", "unknown"):
+        if _is_missing(value):
             return None
         return float(value)
     except (TypeError, ValueError):
         return None
 
 
+def to_int(value: Any) -> int | None:
+    val = to_float(value)
+    return int(val) if val is not None else None
+
+
 def first_path(data: dict[str, Any], paths: tuple[str, ...]) -> Any:
     for path in paths:
         value = get_path(data, path)
-        if value not in (None, "", "unknown"):
+        if not _is_missing(value):
             return value
     return None
 
@@ -128,10 +128,7 @@ def _find_12v_warning_lamp_status(data: dict[str, Any]) -> Any:
             if not isinstance(message, dict):
                 continue
             text = " ".join(str(value) for value in message.values() if isinstance(value, str))
-            text_lower = text.lower()
-            has_12v = "12v" in text_lower or "12 v" in text_lower or "12 volt" in text_lower
-            has_battery = "battery" in text_lower or "batt" in text_lower
-            if has_12v and has_battery:
+            if _text_mentions_12v_battery(text):
                 return (
                     message.get("condition")
                     or message.get("status")

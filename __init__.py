@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypeAlias
 import uuid
-
-import aiohttp
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import HondaLinkAPI
+from .api import HondaLinkAPI, HondaLinkAuthError, HondaLinkError
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_BRAND,
@@ -24,18 +23,17 @@ from .const import (
     CONF_LOCK_COMMAND,
     CONF_PASSWORD,
     CONF_PIN,
-    CONF_REFRESH_TOKEN,
     CONF_SESSION_ID,
     CONF_UNLOCK_COMMAND,
     CONF_VIN,
-    DATA_API,
-    DATA_COORDINATOR,
     DEFAULT_BRAND,
     DEFAULT_LOCK_COMMAND,
     DEFAULT_UNLOCK_COMMAND,
     DOMAIN,
 )
 from .coordinator import HondaLinkDataUpdateCoordinator
+
+HondaLinkConfigEntry: TypeAlias = ConfigEntry[HondaLinkDataUpdateCoordinator]
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
@@ -46,9 +44,7 @@ PLATFORMS: list[Platform] = [
 ]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    hass.data.setdefault(DOMAIN, {})
-
+async def async_setup_entry(hass: HomeAssistant, entry: HondaLinkConfigEntry) -> bool:
     data = dict(entry.data)
     changed = False
     if not data.get(CONF_DEVICE_ID):
@@ -65,7 +61,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if any(current.get(key) != value for key, value in auth_data.items()):
             hass.config_entries.async_update_entry(entry, data={**current, **auth_data})
 
-    session = async_create_clientsession(hass, cookie_jar=aiohttp.CookieJar())
+    session = async_get_clientsession(hass)
     api = HondaLinkAPI(
         session,
         email=data[CONF_EMAIL],
@@ -74,7 +70,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         vin=data[CONF_VIN],
         client_reg_key=data.get(CONF_CLIENT_REG_KEY),
         access_token=data.get(CONF_ACCESS_TOKEN),
-        refresh_token=data.get(CONF_REFRESH_TOKEN),
         expires_at=data.get(CONF_EXPIRES_AT),
         country=data.get(CONF_COUNTRY, "US"),
         language=data.get(CONF_LANGUAGE, "en"),
@@ -86,7 +81,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         brand=data.get(CONF_BRAND, DEFAULT_BRAND),
         on_auth_update=_persist_auth_data,
     )
-    await api.async_ensure_login()
+    try:
+        await api.async_ensure_login()
+    except HondaLinkAuthError as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except HondaLinkError as err:
+        raise ConfigEntryNotReady(str(err)) from err
     _persist_auth_data(api.export_auth_data())
 
     await api.async_ensure_push()
@@ -100,19 +100,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise
     if api.push_active:
         # Populate lock and door state, which the cached dashboard does not include.
-        entry.async_create_background_task(hass, coordinator.async_initial_refresh(), f"{DOMAIN}-initial-refresh")
+        entry.async_create_background_task(
+            hass, coordinator.async_force_refresh(), f"{DOMAIN}-initial-refresh"
+        )
 
-    hass.data[DOMAIN][entry.entry_id] = {
-        DATA_API: api,
-        DATA_COORDINATOR: coordinator,
-    }
+    entry.runtime_data = coordinator
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-    return unload_ok
+async def _async_reload_entry(hass: HomeAssistant, entry: HondaLinkConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: HondaLinkConfigEntry) -> bool:
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

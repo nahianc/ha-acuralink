@@ -36,3 +36,19 @@ because that exact list is known to work, and Honda answers some other filter li
      re-logs in once (serialized with an `asyncio.Lock`), and retries the request.
    - `HondaLinkAPI` accepts an `on_auth_update` callback used by `__init__.py` to persist refreshed tokens
      back to `entry.data` immediately.
+4. Codebase cleanup, efficiency, and HA best practices (`v1.1.0`):
+   - **Coordinator & MQTT push (`coordinator.py`, `push.py`, `api.py`)**: skip the redundant `/dbd/latest`
+     HTTP call after a live MQTT refresh succeeds; unwrap `responseBody` once in `coordinator.data`;
+     cache the working dashboard filter list; batch all 5 MQTT topic subscriptions into one `SUBSCRIBE`;
+     use `clean_session=True`; stop paho auto-reconnect loops on expired authorizer tokens; wake waiters
+     immediately on disconnect instead of polling every 5s.
+   - **Error handling (`api.py`, `__init__.py`, `coordinator.py`, `config_flow.py`)**: add a 30s HTTP
+     timeout, wrap `aiohttp.ClientError`/`TimeoutError` and non-dict JSON, narrow `/dbd/latest` fallback
+     to 4xx errors, re-register `client_reg_key` once on login auth failure, raise `ConfigEntryAuthFailed`
+     / `ConfigEntryNotReady` on setup, and add a `reauth` flow.
+   - **HA best practices & deprecations (`device_tracker.py`, `sensor.py`, `binary_sensor.py`, `lock.py`,
+     `diagnostics.py`, `entity.py`, `button.py`, `__init__.py`, `const.py`)**: migrate to `entry.runtime_data`
+     and `async_get_clientsession`; reload on options updates; fix deprecated `TrackerEntity`/`SourceType`
+     imports; remove `SensorDeviceClass.BATTERY` from `fuel_level`; move `12v_battery_status` diagnostic
+     attributes into `diagnostics.py`; return `None` when `warningLamps` is absent; fix optimistic lock
+     state while post-command refresh is in flight; remove unused constants and `async_get_profile`.

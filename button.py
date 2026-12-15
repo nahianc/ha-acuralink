@@ -1,21 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import BRAND_ACURA, DATA_COORDINATOR, DOMAIN
+from . import HondaLinkConfigEntry
+from .const import BRAND_ACURA
 from .coordinator import HondaLinkDataUpdateCoordinator
 from .entity import HondaLinkEntity
 
 
 @dataclass(frozen=True, kw_only=True)
 class HondaLinkButtonDescription(ButtonEntityDescription):
-    press_fn: Callable[[HondaLinkDataUpdateCoordinator], object]
+    press_fn: Callable[[HondaLinkDataUpdateCoordinator], Awaitable[None]]
     acura_only: bool = False
 
 
@@ -53,6 +53,7 @@ BUTTONS: tuple[HondaLinkButtonDescription, ...] = (
     HondaLinkButtonDescription(
         key="update_location",
         translation_key="update_location",
+        icon="mdi:crosshairs-gps",
         acura_only=True,
         press_fn=lambda coordinator: coordinator.async_update_location(),
     ),
@@ -65,8 +66,10 @@ BUTTONS: tuple[HondaLinkButtonDescription, ...] = (
 )
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
-    coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+async def async_setup_entry(
+    hass: HomeAssistant, entry: HondaLinkConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    coordinator = entry.runtime_data
     async_add_entities(
         HondaLinkButton(coordinator, entry, description)
         for description in BUTTONS
@@ -77,7 +80,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 class HondaLinkButton(HondaLinkEntity, ButtonEntity):
     entity_description: HondaLinkButtonDescription
 
-    def __init__(self, coordinator: HondaLinkDataUpdateCoordinator, entry: ConfigEntry, description: HondaLinkButtonDescription) -> None:
+    def __init__(
+        self,
+        coordinator: HondaLinkDataUpdateCoordinator,
+        entry: HondaLinkConfigEntry,
+        description: HondaLinkButtonDescription,
+    ) -> None:
         super().__init__(coordinator, entry, description.key)
         self.entity_description = description
 

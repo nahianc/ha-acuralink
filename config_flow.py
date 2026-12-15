@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
-import uuid
 from typing import Any
+import uuid
 
 import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .api import HondaLinkAPI, HondaLinkAuthError, HondaLinkError
 from .const import (
@@ -26,7 +28,6 @@ from .const import (
     CONF_NAME,
     CONF_PASSWORD,
     CONF_PIN,
-    CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
     CONF_SESSION_ID,
     CONF_UNLOCK_COMMAND,
@@ -42,8 +43,16 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
-def _vehicle_title(vehicle: dict[str, Any] | None, vin: str, custom_name: str | None = None, make: str = "Honda") -> str:
+
+def _vehicle_title(
+    vehicle: dict[str, Any] | None,
+    vin: str,
+    custom_name: str | None = None,
+    make: str = "Honda",
+    brand_name: str = DEFAULT_NAME,
+) -> str:
     if custom_name:
         return custom_name
     vehicle = vehicle or {}
@@ -54,12 +63,12 @@ def _vehicle_title(vehicle: dict[str, Any] | None, vin: str, custom_name: str | 
     model = vehicle.get("ModelGroupNameFriendly") or vehicle.get("ModelCode")
     if year and model:
         return f"{year} {make} {model}"
-    return f"{DEFAULT_NAME} {vin[-6:]}"
+    return f"{brand_name} {vin[-6:]}"
 
 
-def _vehicle_label(vehicle: dict[str, Any]) -> str:
+def _vehicle_label(vehicle: dict[str, Any], make: str = "Honda", brand_name: str = DEFAULT_NAME) -> str:
     vin = vehicle.get("VIN", "")
-    title = _vehicle_title(vehicle, vin)
+    title = _vehicle_title(vehicle, vin, make=make, brand_name=brand_name)
     return f"{title} ({vin})"
 
 
@@ -72,6 +81,7 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._vehicles: list[dict[str, Any]] = []
         self._custom_name: str | None = None
         self._brand: str = DEFAULT_BRAND
+        self._reauth_entry: config_entries.ConfigEntry | None = None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
@@ -83,6 +93,11 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vin = user_input.get(CONF_VIN, "").strip().upper()
             self._custom_name = user_input.get(CONF_NAME, "").strip() or None
             self._brand = user_input.get(CONF_BRAND, DEFAULT_BRAND)
+
+            if vin:
+                await self.async_set_unique_id(vin)
+                self._abort_if_unique_id_configured()
+
             device_id = str(uuid.uuid4())
             session_id = str(uuid.uuid4())
 
@@ -147,8 +162,8 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(CONF_BRAND, default=DEFAULT_BRAND): vol.In({key: item["name"] for key, item in BRANDS.items()}),
                 vol.Required(CONF_EMAIL): str,
-                vol.Required(CONF_PASSWORD): str,
-                vol.Required(CONF_PIN): str,
+                vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+                vol.Required(CONF_PIN): _PASSWORD_SELECTOR,
                 vol.Optional(CONF_VIN, default=""): str,
                 vol.Optional(CONF_NAME, default=""): str,
             }
@@ -158,6 +173,7 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_vehicle(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
         vehicles_by_vin = {item["VIN"]: item for item in self._vehicles if item.get("VIN")}
+        brand_info = BRANDS.get(self._brand, BRANDS[DEFAULT_BRAND])
 
         if user_input is not None:
             vin = user_input[CONF_VIN]
@@ -170,12 +186,78 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(vin)
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
-                    title=_vehicle_title(vehicle_info, vin, self._custom_name, BRANDS[self._brand]["make"]),
+                    title=_vehicle_title(
+                        vehicle_info, vin, self._custom_name, brand_info["make"], brand_info["name"]
+                    ),
                     data=data,
                 )
 
-        schema = vol.Schema({vol.Required(CONF_VIN): vol.In({vin: _vehicle_label(vehicle) for vin, vehicle in vehicles_by_vin.items()})})
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_VIN): vol.In(
+                    {
+                        vin: _vehicle_label(vehicle, brand_info["make"], brand_info["name"])
+                        for vin, vehicle in vehicles_by_vin.items()
+                    }
+                )
+            }
+        )
         return self.async_show_form(step_id="vehicle", data_schema=schema, errors=errors)
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]):
+        self._reauth_entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        entry = self._reauth_entry
+        if entry is None:
+            return self.async_abort(reason="unknown")
+
+        if user_input is not None:
+            email = user_input[CONF_EMAIL].strip()
+            password = user_input[CONF_PASSWORD]
+            api = HondaLinkAPI(
+                async_get_clientsession(self.hass),
+                email=email,
+                password=password,
+                pin=entry.options.get(CONF_PIN, entry.data.get(CONF_PIN)),
+                vin=entry.data.get(CONF_VIN),
+                device_id=entry.data.get(CONF_DEVICE_ID),
+                session_id=entry.data.get(CONF_SESSION_ID),
+                brand=entry.data.get(CONF_BRAND, DEFAULT_BRAND),
+            )
+            try:
+                await api.async_login()
+            except HondaLinkAuthError as err:
+                _LOGGER.warning("HondaLink re-authentication failed: %s", err)
+                errors["base"] = "invalid_auth"
+            except HondaLinkError as err:
+                _LOGGER.warning("HondaLink connection failed during re-authentication: %s", err)
+                errors["base"] = "cannot_connect"
+            except Exception:
+                _LOGGER.exception("Unexpected HondaLink re-authentication error")
+                errors["base"] = "unknown"
+            else:
+                self.hass.config_entries.async_update_entry(
+                    entry,
+                    data={
+                        **entry.data,
+                        CONF_EMAIL: email,
+                        CONF_PASSWORD: password,
+                        **api.export_auth_data(),
+                    },
+                )
+                await self.hass.config_entries.async_reload(entry.entry_id)
+                return self.async_abort(reason="reauth_successful")
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_EMAIL, default=entry.data.get(CONF_EMAIL, "")): str,
+                vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+            }
+        )
+        return self.async_show_form(step_id="reauth_confirm", data_schema=schema, errors=errors)
 
     async def _async_create_vehicle_entry(
         self,
@@ -186,10 +268,13 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         vin: str,
         vehicle_info: dict[str, Any] | None,
     ):
+        brand_info = BRANDS.get(self._brand, BRANDS[DEFAULT_BRAND])
         await self.async_set_unique_id(vin)
         self._abort_if_unique_id_configured()
         return self.async_create_entry(
-            title=_vehicle_title(vehicle_info, vin, self._custom_name, BRANDS[self._brand]["make"]),
+            title=_vehicle_title(
+                vehicle_info, vin, self._custom_name, brand_info["make"], brand_info["name"]
+            ),
             data=self._entry_data(api, email, password, pin, vin, vehicle_info),
         )
 
@@ -211,7 +296,6 @@ class HondaLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_VEHICLE_INFO: vehicle_info or {},
             CONF_CLIENT_REG_KEY: api.client_reg_key,
             CONF_ACCESS_TOKEN: api.access_token,
-            CONF_REFRESH_TOKEN: api.refresh_token,
             CONF_EXPIRES_AT: api.expires_at,
             CONF_COUNTRY: api.country,
             CONF_LANGUAGE: api.language,
@@ -237,8 +321,11 @@ class HondaLinkOptionsFlowHandler(config_entries.OptionsFlow):
         data = self.config_entry.data
         schema = vol.Schema(
             {
-                vol.Required(CONF_PIN, default=options.get(CONF_PIN, data.get(CONF_PIN, ""))): str,
-                vol.Required(CONF_SCAN_INTERVAL, default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)): int,
+                vol.Required(CONF_PIN, default=options.get(CONF_PIN, data.get(CONF_PIN, ""))): _PASSWORD_SELECTOR,
+                vol.Required(
+                    CONF_SCAN_INTERVAL,
+                    default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1)),
                 vol.Required(CONF_LOCK_COMMAND, default=options.get(CONF_LOCK_COMMAND, DEFAULT_LOCK_COMMAND)): str,
                 vol.Required(CONF_UNLOCK_COMMAND, default=options.get(CONF_UNLOCK_COMMAND, DEFAULT_UNLOCK_COMMAND)): str,
             }

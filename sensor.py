@@ -1,24 +1,26 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
 from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfPressure, UnitOfSpeed
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.unit_conversion import SpeedConverter
 
-from .const import DATA_COORDINATOR, DOMAIN
+from . import HondaLinkConfigEntry
 from .entity import HondaLinkEntity
 from .util import (
-    find_12v_battery_candidates,
     find_12v_battery_status,
     get_path,
-    leaf_paths,
     parse_iso_datetime,
-    status_body,
     to_float,
     to_int,
 )
@@ -37,7 +39,7 @@ def _speed_mph(body: dict[str, Any]) -> float | None:
     return speed
 
 
-def _tire(path: str):
+def _tire(path: str) -> Callable[[dict[str, Any]], int | None]:
     return lambda body: to_int(get_path(body, f"tireStatus.{path}.pressureData.value"))
 
 
@@ -45,8 +47,8 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
     HondaLinkSensorDescription(
         key="fuel_level",
         translation_key="fuel_level",
+        icon="mdi:gas-station",
         native_unit_of_measurement=PERCENTAGE,
-        device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda body: to_int(get_path(body, "fuelLevel.currentLevel.value")),
     ),
@@ -77,11 +79,6 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
         key="12v_battery_status",
         translation_key="12v_battery_status",
         value_fn=find_12v_battery_status,
-        attr_fn=lambda body: {
-            "battery_candidates": find_12v_battery_candidates(body),
-            "dashboard_keys": sorted(body.keys()),
-            "dashboard_leaf_paths": leaf_paths(body),
-        },
     ),
     HondaLinkSensorDescription(
         key="front_left_tire_pressure",
@@ -132,24 +129,26 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
 )
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
-    coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
+async def async_setup_entry(
+    hass: HomeAssistant, entry: HondaLinkConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
+    coordinator = entry.runtime_data
     async_add_entities(HondaLinkSensor(coordinator, entry, description) for description in SENSORS)
 
 
 class HondaLinkSensor(HondaLinkEntity, SensorEntity):
     entity_description: HondaLinkSensorDescription
 
-    def __init__(self, coordinator, entry: ConfigEntry, description: HondaLinkSensorDescription) -> None:
+    def __init__(self, coordinator, entry: HondaLinkConfigEntry, description: HondaLinkSensorDescription) -> None:
         super().__init__(coordinator, entry, description.key)
         self.entity_description = description
 
     @property
     def native_value(self) -> Any:
-        return self.entity_description.value_fn(status_body(self.coordinator.data or {}))
+        return self.entity_description.value_fn(self._body)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         if self.entity_description.attr_fn is None:
             return None
-        return self.entity_description.attr_fn(status_body(self.coordinator.data or {}))
+        return self.entity_description.attr_fn(self._body)

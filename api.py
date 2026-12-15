@@ -2,22 +2,21 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import time
-import uuid
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
+import uuid
 
 import aiohttp
 
 from .const import (
-    API_BASE,
     ACURA_DASHBOARD_FILTERS,
+    API_BASE,
     BRAND_ACURA,
     BRANDS,
-    DEFAULT_BRAND,
     CONF_ACCESS_TOKEN,
     CONF_CLIENT_REG_KEY,
     CONF_COUNTRY,
@@ -25,9 +24,9 @@ from .const import (
     CONF_EXPIRES_AT,
     CONF_HIDAS_IDENT,
     CONF_LANGUAGE,
-    CONF_REFRESH_TOKEN,
     CONF_SESSION_ID,
     DASHBOARD_FILTER_SETS,
+    DEFAULT_BRAND,
     DEFAULT_COUNTRY,
     DEFAULT_LANGUAGE,
     DEFAULT_LOCK_COMMAND,
@@ -44,13 +43,16 @@ from .push import HondaLinkPushClient, HondaLinkPushDisconnected, HondaLinkPushE
 _LOGGER = logging.getLogger(__name__)
 DASHBOARD_REFRESH_WAIT = 20
 PUSH_RETRY_DELAY = 60
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 _DYNAMIC_BACKEND_ERROR_CODE = "0x01130009"
 _INVALID_SCOPE_ERROR_CODE = "0001-01-1150"
 _UNAUTHORIZED_ERROR_CODE = "0001-01-1154"
 
 
 class HondaLinkError(Exception):
-    pass
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class HondaLinkAuthError(HondaLinkError):
@@ -127,7 +129,6 @@ class HondaLinkAPI:
         vin: str | None = None,
         client_reg_key: str | None = None,
         access_token: str | None = None,
-        refresh_token: str | None = None,
         expires_at: float | None = None,
         country: str = DEFAULT_COUNTRY,
         language: str = DEFAULT_LANGUAGE,
@@ -146,13 +147,13 @@ class HondaLinkAPI:
         self._login_lock = asyncio.Lock()
         self._on_auth_update = on_auth_update
         self._brand = BRANDS[self.brand]
+        self._dashboard_filters: list[str] | None = None
         self.email = email
         self.password = password
         self.pin = pin or ""
         self.vin = vin
         self.client_reg_key = client_reg_key
         self.access_token = access_token
-        self.refresh_token = refresh_token
         self.expires_at = expires_at or 0
         self.country = country or DEFAULT_COUNTRY
         self.language = language or DEFAULT_LANGUAGE
@@ -175,9 +176,37 @@ class HondaLinkAPI:
         return self.client_reg_key
 
     async def async_login(self) -> None:
+        had_reg_key = bool(self.client_reg_key)
         if not self.client_reg_key:
             await self.async_register_client()
 
+        try:
+            data = await self._async_generate_token()
+        except HondaLinkAuthError:
+            if not had_reg_key:
+                raise
+            # Recover if a persisted client_reg_key was invalidated server-side.
+            _LOGGER.debug("Login failed with persisted client_reg_key; re-registering client")
+            self.client_reg_key = None
+            await self.async_register_client()
+            data = await self._async_generate_token()
+
+        token = data.get("token") or {}
+        user = data.get("user") or {}
+        access_token = token.get("access_token")
+        if not access_token:
+            raise HondaLinkAuthError(f"Login did not return access_token: {_redact_payload(data)}")
+
+        self.access_token = access_token
+        expires_in = int(token.get("expires_in") or 0)
+        self.expires_at = time.time() + max(expires_in - 300, 60)
+        self.country = user.get("country_code") or self.country or DEFAULT_COUNTRY
+        self.language = user.get("language_code") or self.language or DEFAULT_LANGUAGE
+        self.hidas_ident = user.get("hidas_ident") or self.hidas_ident
+        if self._on_auth_update is not None:
+            self._on_auth_update(self.export_auth_data())
+
+    async def _async_generate_token(self) -> dict[str, Any]:
         data = await self._request_identity(
             "POST",
             "/hidas/rs/token/generate",
@@ -188,25 +217,9 @@ class HondaLinkAPI:
                 "client_reg_key": self.client_reg_key,
             },
         )
-
         if data.get("request_status") != "success":
             raise HondaLinkAuthError(f"Login failed: {_redact_payload(data)}")
-
-        token = data.get("token") or {}
-        user = data.get("user") or {}
-        access_token = token.get("access_token")
-        if not access_token:
-            raise HondaLinkAuthError(f"Login did not return access_token: {_redact_payload(data)}")
-
-        self.access_token = access_token
-        self.refresh_token = token.get("refresh_token")
-        expires_in = int(token.get("expires_in") or 0)
-        self.expires_at = time.time() + max(expires_in - 300, 60)
-        self.country = user.get("country_code") or self.country or DEFAULT_COUNTRY
-        self.language = user.get("language_code") or self.language or DEFAULT_LANGUAGE
-        self.hidas_ident = user.get("hidas_ident") or self.hidas_ident
-        if self._on_auth_update is not None:
-            self._on_auth_update(self.export_auth_data())
+        return data
 
     async def async_ensure_login(self) -> None:
         if self.access_token and self.expires_at > time.time() and self.hidas_ident:
@@ -227,7 +240,6 @@ class HondaLinkAPI:
         return {
             CONF_CLIENT_REG_KEY: self.client_reg_key,
             CONF_ACCESS_TOKEN: self.access_token,
-            CONF_REFRESH_TOKEN: self.refresh_token,
             CONF_EXPIRES_AT: self.expires_at,
             CONF_COUNTRY: self.country,
             CONF_LANGUAGE: self.language,
@@ -282,9 +294,6 @@ class HondaLinkAPI:
             return vehicles[0]
         return None
 
-    async def async_get_profile(self, vin: str) -> dict[str, Any]:
-        return await self._request_api("GET", f"/REST/NGT/myProfile/1.0/{vin}")
-
     async def async_get_dashboard_latest(self, vin: str | None = None) -> dict[str, Any]:
         vin = vin or self.vin
         if not vin:
@@ -292,12 +301,14 @@ class HondaLinkAPI:
         path = f"/REST/NGT/CIG/dbd/latest/{vin}"
         dated_body = {"fromDate": "", "toDate": ""}
         if self.brand == BRAND_ACURA:
-            # The Acura app posts an empty body.
+            # The Acura app posts an empty body; fall back to dated_body only on 4xx client errors.
             try:
                 data = await self._request_api("POST", path, json_body={})
             except HondaLinkAuthError:
                 raise
-            except HondaLinkError:
+            except HondaLinkError as err:
+                if err.status is None or err.status >= 500:
+                    raise
                 data = await self._request_api("POST", path, json_body=dated_body)
         else:
             data = await self._request_api("POST", path, json_body=dated_body)
@@ -305,16 +316,21 @@ class HondaLinkAPI:
             raise HondaLinkError(f"Dashboard request failed: {_redact_payload(data)}")
         return data
 
+    def _dashboard_filter_candidates(self) -> list[list[str]]:
+        base: list[list[str]] = list(DASHBOARD_FILTER_SETS)
+        if self.brand == BRAND_ACURA:
+            base.insert(0, ACURA_DASHBOARD_FILTERS)
+        if self._dashboard_filters is not None:
+            return [self._dashboard_filters, *[f for f in base if f != self._dashboard_filters]]
+        return base
+
     async def async_request_dashboard_update(self, vin: str | None = None) -> HondaLinkCommandResult:
         vin = vin or self.vin
         if not vin:
             raise HondaLinkError("VIN is required")
         await self.async_ensure_push()
         last_error: HondaLinkError | None = None
-        filter_sets = DASHBOARD_FILTER_SETS
-        if self.brand == BRAND_ACURA:
-            filter_sets = (ACURA_DASHBOARD_FILTERS, *DASHBOARD_FILTER_SETS)
-        for filters in filter_sets:
+        for filters in self._dashboard_filter_candidates():
             body: dict[str, Any] = {"device": vin}
             if filters:
                 body["filters"] = filters
@@ -324,6 +340,7 @@ class HondaLinkAPI:
                     "/REST/NGT/CIG/dbd/async",
                     json_body=body,
                 )
+                self._dashboard_filters = filters
                 break
             except HondaLinkError as err:
                 # AcuraLink answers an unsupported filter list with 'Unauthorized'.
@@ -335,31 +352,14 @@ class HondaLinkAPI:
                 raise last_error
             raise HondaLinkError("Dashboard refresh request failed")
 
-        response_body = data.get("responseBody") or {}
-        request_id = response_body.get("cigServiceRequestId")
-        status = _lower_status(data.get("status"))
-
-        if status not in ("success", "in_progress", ""):
-            message = response_body.get("errorMessage") or str(data)
-            raise HondaLinkCommandError(message)
-
-        if not request_id:
-            return HondaLinkCommandResult(None, data)
-
-        try:
-            result = await self._poll_cig_result("dbd", request_id, timeout=60, poll_interval=3)
-        except HondaLinkCommandError:
-            raise
-        except HondaLinkError as err:
-            # AcuraLink 2GX vehicles deliver refresh results over MQTT, not the REST results
-            # endpoint; the request was accepted, so give the car time to report, then the
-            # caller re-reads /dbd/latest.
-            if self.brand != BRAND_ACURA:
-                raise
-            _LOGGER.debug("Dashboard results endpoint unavailable (%s); waiting for latest data", err)
-            await asyncio.sleep(DASHBOARD_REFRESH_WAIT)
-            result = {"status": "submitted", "responseBody": response_body}
-        return HondaLinkCommandResult(request_id, result)
+        return await self._async_resolve_cig_result(
+            "dbd",
+            data,
+            timeout=60,
+            poll_interval=3,
+            allow_in_progress=True,
+            dashboard_fallback=True,
+        )
 
     async def async_start_engine(self, *, extend: bool = False) -> HondaLinkCommandResult:
         return await self._async_cig_command(
@@ -376,35 +376,40 @@ class HondaLinkAPI:
         )
 
     async def async_lock(self) -> HondaLinkCommandResult:
-        body = {"device": self._vin(), "pin": self._pin()}
-        if self.lock_command == DEFAULT_LOCK_COMMAND:
-            body["delay"] = {"unit": "Minutes", "value": 2}
-        try:
-            return await self._async_cig_command("lk", self.lock_command, body)
-        except HondaLinkCommandError as err:
-            if self.lock_command != LEGACY_LOCK_COMMAND or not _is_dynamic_backend_error(err):
-                raise
-        return await self._async_cig_command(
-            "lk",
-            DEFAULT_LOCK_COMMAND,
-            {"device": self._vin(), "pin": self._pin(), "delay": {"unit": "Minutes", "value": 2}},
+        return await self._async_lock_command(
+            self.lock_command,
+            fallback=DEFAULT_LOCK_COMMAND,
+            legacy=LEGACY_LOCK_COMMAND,
+            include_delay_for_default=True,
         )
 
     async def async_unlock(self) -> HondaLinkCommandResult:
-        try:
-            return await self._async_cig_command(
-                "lk",
-                self.unlock_command,
-                {"device": self._vin(), "pin": self._pin()},
-            )
-        except HondaLinkCommandError as err:
-            if self.unlock_command != LEGACY_UNLOCK_COMMAND or not _is_dynamic_backend_error(err):
-                raise
-        return await self._async_cig_command(
-            "lk",
-            DEFAULT_UNLOCK_COMMAND,
-            {"device": self._vin(), "pin": self._pin()},
+        return await self._async_lock_command(
+            self.unlock_command,
+            fallback=DEFAULT_UNLOCK_COMMAND,
+            legacy=LEGACY_UNLOCK_COMMAND,
         )
+
+    async def _async_lock_command(
+        self,
+        command: str,
+        *,
+        fallback: str,
+        legacy: str,
+        include_delay_for_default: bool = False,
+    ) -> HondaLinkCommandResult:
+        def _body(cmd: str) -> dict[str, Any]:
+            payload: dict[str, Any] = {"device": self._vin(), "pin": self._pin()}
+            if include_delay_for_default and cmd == fallback:
+                payload["delay"] = {"unit": "Minutes", "value": 2}
+            return payload
+
+        try:
+            return await self._async_cig_command("lk", command, _body(command))
+        except HondaLinkCommandError as err:
+            if command != legacy or not _is_dynamic_backend_error(err):
+                raise
+        return await self._async_cig_command("lk", fallback, _body(fallback))
 
     async def async_request_location(self) -> HondaLinkCommandResult:
         """Ask the vehicle for its current position (the app's Locate / Update Location)."""
@@ -453,11 +458,32 @@ class HondaLinkAPI:
             )
         except HondaLinkError as err:
             raise HondaLinkCommandError(str(err)) from err
+
+        return await self._async_resolve_cig_result(
+            engine,
+            data,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            command_label=f"{engine}/{command}",
+        )
+
+    async def _async_resolve_cig_result(
+        self,
+        engine: str,
+        data: dict[str, Any],
+        *,
+        timeout: int,
+        poll_interval: int,
+        allow_in_progress: bool = False,
+        dashboard_fallback: bool = False,
+        command_label: str = "",
+    ) -> HondaLinkCommandResult:
         response_body = data.get("responseBody") or {}
         request_id = response_body.get("cigServiceRequestId")
         status = _lower_status(data.get("status"))
+        valid_statuses = ("success", "in_progress", "") if allow_in_progress else ("success", "")
 
-        if status not in ("success", ""):
+        if status not in valid_statuses:
             message = response_body.get("errorMessage") or str(data)
             raise HondaLinkCommandError(message)
 
@@ -469,15 +495,20 @@ class HondaLinkAPI:
         except HondaLinkCommandError:
             raise
         except HondaLinkError as err:
-            # AcuraLink 2GX vehicles report command results over MQTT; the REST results
-            # endpoint answers 'Unauthorized'. The command itself was accepted, so treat
-            # it as submitted rather than failed.
-            if self.brand != BRAND_ACURA or not (
-                isinstance(err, HondaLinkResultUnavailable) or _is_unauthorized_error(err)
-            ):
+            if self.brand != BRAND_ACURA:
                 raise
-            _LOGGER.debug("Command %s/%s accepted; result not readable (%s)", engine, command, err)
-            result = {"status": "submitted", "responseBody": response_body}
+            if dashboard_fallback:
+                # AcuraLink 2GX vehicles deliver refresh results over MQTT, not the REST results
+                # endpoint; give the car time to report, then the caller re-reads /dbd/latest.
+                _LOGGER.debug("Dashboard results endpoint unavailable (%s); waiting for latest data", err)
+                await asyncio.sleep(DASHBOARD_REFRESH_WAIT)
+                result = {"status": "submitted", "responseBody": response_body}
+            elif isinstance(err, HondaLinkResultUnavailable) or _is_unauthorized_error(err):
+                # Command was accepted; REST results endpoint answers 'Unauthorized' on 2GX.
+                _LOGGER.debug("Command %s accepted; result not readable (%s)", command_label or engine, err)
+                result = {"status": "submitted", "responseBody": response_body}
+            else:
+                raise
         return HondaLinkCommandResult(request_id, result)
 
     async def _poll_cig_result(
@@ -500,7 +531,9 @@ class HondaLinkAPI:
             )
             last_data = data
             response_body = data.get("responseBody") or {}
-            status = _lower_status(data.get("status") or response_body.get("status") or response_body.get("commandStatus"))
+            status = _lower_status(
+                data.get("status") or response_body.get("status") or response_body.get("commandStatus")
+            )
 
             if status in ("success", "completed", "complete", "ok"):
                 return data
@@ -513,12 +546,15 @@ class HondaLinkAPI:
         raise HondaLinkCommandError(f"Command timed out waiting for completion: {last_data}")
 
     async def _poll_push_result(self, request_id: str, timeout: float) -> dict[str, Any]:
+        assert self.push is not None
         deadline = time.monotonic() + timeout
         try:
             while True:
                 remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HondaLinkCommandError("Command timed out waiting for completion")
                 try:
-                    reported = await self.push.async_wait_result(request_id, max(remaining, 0.1))
+                    reported = await self.push.async_wait_result(request_id, remaining)
                 except HondaLinkPushDisconnected as err:
                     raise HondaLinkResultUnavailable(str(err)) from err
                 except HondaLinkPushError as err:
@@ -530,8 +566,6 @@ class HondaLinkAPI:
                     return data
                 if status in ("failure", "failed", "error"):
                     raise HondaLinkCommandError(response_body.get("errorMessage") or str(data))
-                if remaining <= 0:
-                    raise HondaLinkCommandError(f"Command timed out waiting for completion: {data}")
         finally:
             self.push.release(request_id)
 
@@ -561,24 +595,30 @@ class HondaLinkAPI:
         await self.async_ensure_login()
         url = f"{API_BASE}{path}"
         used_token = self.access_token
-        headers = self._api_headers()
         try:
-            data = await self._send(method, url, headers=headers, json_body=json_body)
+            data = await self._send(method, url, headers=self._api_headers(), json_body=json_body)
         except HondaLinkAuthError:
             if not retry:
                 raise
             _LOGGER.debug("HondaLink API returned 401/403 on %s; re-authenticating and retrying", path)
-            await self._async_relogin(used_token)
-            headers = self._api_headers()
-            return await self._send(method, url, headers=headers, json_body=json_body)
+            return await self._retry_after_relogin(method, url, used_token, json_body=json_body)
 
         error_code = str((data.get("Header") or {}).get("ErrorCode") or "")
         if retry and error_code == "401":
-            await self._async_relogin(used_token)
-            headers = self._api_headers()
-            data = await self._send(method, url, headers=headers, json_body=json_body)
+            return await self._retry_after_relogin(method, url, used_token, json_body=json_body)
 
         return data
+
+    async def _retry_after_relogin(
+        self,
+        method: str,
+        url: str,
+        failed_token: str | None,
+        *,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        await self._async_relogin(failed_token)
+        return await self._send(method, url, headers=self._api_headers(), json_body=json_body)
 
     async def _send(
         self,
@@ -589,26 +629,39 @@ class HondaLinkAPI:
         data: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        async with self.session.request(
-            method,
-            url,
-            headers=headers,
-            data=data,
-            json=json_body,
-        ) as response:
-            text = await response.text()
-            try:
-                payload = json.loads(text) if text else {}
-            except json.JSONDecodeError as err:
-                raise HondaLinkError(f"Invalid JSON from HondaLink: {response.status} {text}") from err
+        try:
+            async with self.session.request(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                json=json_body,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                text = await response.text()
+                status = response.status
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise HondaLinkError(f"HondaLink network error: {err}") from err
 
-            if response.status in (401, 403):
-                raise HondaLinkAuthError(f"HondaLink authorization failed: {_redact_payload(payload)}")
-            if response.status >= 400:
-                raise HondaLinkError(f"HondaLink request failed: HTTP {response.status} {_redact_payload(payload)}")
-            return payload
+        try:
+            payload = json.loads(text) if text else {}
+        except json.JSONDecodeError as err:
+            raise HondaLinkError(f"Invalid JSON from HondaLink: {status} {text}", status=status) from err
+
+        if not isinstance(payload, dict):
+            raise HondaLinkError(
+                f"Unexpected JSON payload from HondaLink: {status} {type(payload).__name__}",
+                status=status,
+            )
+
+        if status in (401, 403):
+            raise HondaLinkAuthError(f"HondaLink authorization failed: {_redact_payload(payload)}", status=status)
+        if status >= 400:
+            raise HondaLinkError(f"HondaLink request failed: HTTP {status} {_redact_payload(payload)}", status=status)
+        return payload
 
     def _api_headers(self) -> dict[str, str]:
+        now = utc_timestamp()
         headers = {
             "Authorization": f"Bearer {self.access_token}",
             "Accept": "application/json",
@@ -619,8 +672,8 @@ class HondaLinkAPI:
             "hondaHeaderType.siteId": self.client_reg_key or "",
             "hondaHeaderType.businessId": self._brand["business_id"],
             "hondaHeaderType.systemId": self._brand["system_id"],
-            "hondaHeaderType.collectedTimestamp": utc_timestamp(),
-            "hondaHeaderType.collectedTimeStamp": utc_timestamp(),
+            "hondaHeaderType.collectedTimestamp": now,
+            "hondaHeaderType.collectedTimeStamp": now,
             "hondaHeaderType.clientType": "Mobile",
             "hondaHeaderType.deviceID": self.device_id,
             "hondaHeaderType.sessionID": self.session_id,

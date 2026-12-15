@@ -15,9 +15,17 @@
       },
       "vehicle": {
         "title": "Select vehicle",
-        "description": "Choose the Honda vehicle to add.",
+        "description": "Choose the vehicle to add.",
         "data": {
           "vin": "Vehicle"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate",
+        "description": "Your HondaLink/AcuraLink session expired or credentials changed. Enter your account credentials to reconnect.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
         }
       }
     },
@@ -28,7 +36,9 @@
       "vin_required": "No vehicle was discovered. Enter the VIN manually."
     },
     "abort": {
-      "already_configured": "This vehicle is already configured."
+      "already_configured": "This vehicle is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "unknown": "Unexpected error."
     }
   },
   "options": {
